@@ -1,0 +1,6 @@
+{
+  "name": "FitLife AI",
+  "description": "FitLife AI & FitLife Care — Sehat Dimulai dari Langkah Kecil. Pelacak aktivitas harian, pendampingan lansia & demensia/Alzheimer, dan AI Health Assistant.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

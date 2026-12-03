@@ -1,0 +1,764 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 4.1: Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Shared Hardened Primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDateKey(val) {
+      return val is string && val.size() == 10 && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isValidAuthorizedUids(uids) {
+      return uids is list && uids.size() >= 1 && uids.size() <= 10 && uids[0] is string && isValidId(uids[0]);
+    }
+
+    function isPatientOwner(patientId) {
+      return exists(/databases/$(database)/documents/patient_profiles/$(patientId))
+        && get(/databases/$(database)/documents/patient_profiles/$(patientId)).data.ownerId == request.auth.uid;
+    }
+
+    function isPatientMember(patientId) {
+      return exists(/databases/$(database)/documents/patient_profiles/$(patientId))
+        && request.auth.uid in get(/databases/$(database)/documents/patient_profiles/$(patientId)).data.authorizedUids;
+    }
+
+    function isActiveCareMember(patientId) {
+      return isPatientOwner(patientId) || (
+        isPatientMember(patientId)
+        && (
+          !exists(/databases/$(database)/documents/caregiver_relationships/$(patientId + '_' + request.auth.uid))
+          || get(/databases/$(database)/documents/caregiver_relationships/$(patientId + '_' + request.auth.uid)).data.status == 'active'
+        )
+      );
+    }
+
+    function canMemberEditRoutine(patientId) {
+      return isPatientOwner(patientId) || (
+        isActiveCareMember(patientId)
+        && (
+          !exists(/databases/$(database)/documents/caregiver_permissions/$(patientId + '_' + request.auth.uid))
+          || get(/databases/$(database)/documents/caregiver_permissions/$(patientId + '_' + request.auth.uid)).data.canEditRoutine == true
+        )
+      );
+    }
+
+    function canMemberWriteCareLog(patientId) {
+      return isPatientOwner(patientId) || (
+        isActiveCareMember(patientId)
+        && (
+          !exists(/databases/$(database)/documents/caregiver_permissions/$(patientId + '_' + request.auth.uid))
+          || get(/databases/$(database)/documents/caregiver_permissions/$(patientId + '_' + request.auth.uid)).data.canWriteCareLog == true
+        )
+      );
+    }
+
+    function canMemberManageSafeZone(patientId) {
+      return isPatientOwner(patientId) || (
+        isActiveCareMember(patientId)
+        && (
+          !exists(/databases/$(database)/documents/caregiver_permissions/$(patientId + '_' + request.auth.uid))
+          || get(/databases/$(database)/documents/caregiver_permissions/$(patientId + '_' + request.auth.uid)).data.canManageSafeZone == true
+        )
+      );
+    }
+
+    function canMemberTriggerSOS(patientId) {
+      return isPatientOwner(patientId) || (
+        isActiveCareMember(patientId)
+        && (
+          !exists(/databases/$(database)/documents/caregiver_permissions/$(patientId + '_' + request.auth.uid))
+          || get(/databases/$(database)/documents/caregiver_permissions/$(patientId + '_' + request.auth.uid)).data.canTriggerSOS == true
+        )
+      );
+    }
+
+    function isOwnerSyncingAuthorizedUids(patientId) {
+      return isPatientOwner(patientId)
+        && incoming().patientId == existing().patientId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().authorizedUids == get(/databases/$(database)/documents/patient_profiles/$(patientId)).data.authorizedUids
+        && incoming().diff(existing()).affectedKeys().hasOnly(['authorizedUids', 'updatedAt']);
+    }
+
+    // Validation Blueprints (Anti-Update-Gap)
+    function isValidUserAccount(data) {
+      return data.keys().hasAll([
+          'uid', 'email', 'displayName', 'role', 'patientModeEnabled', 'fontScale',
+          'heightCm', 'weightKg', 'dailyStepTarget', 'aiConsentGranted',
+          'locationConsentGranted', 'healthBridgeProvider', 'onboardingCompleted',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'role', 'patientModeEnabled', 'fontScale',
+          'heightCm', 'weightKg', 'dailyStepTarget', 'aiConsentGranted',
+          'locationConsentGranted', 'healthBridgeProvider', 'activePatientId',
+          'onboardingCompleted', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 180
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.role in ['patient', 'family', 'caregiver']
+        && data.patientModeEnabled is bool
+        && data.fontScale in ['normal', 'large', 'xlarge']
+        && data.heightCm is number && data.heightCm >= 50 && data.heightCm <= 250
+        && data.weightKg is number && data.weightKg >= 20 && data.weightKg <= 300
+        && data.dailyStepTarget is number && data.dailyStepTarget >= 500 && data.dailyStepTarget <= 50000
+        && data.aiConsentGranted is bool
+        && data.locationConsentGranted is bool
+        && data.healthBridgeProvider in ['none', 'health_connect', 'apple_healthkit']
+        && (!('activePatientId' in data) || isValidId(data.activePatientId))
+        && data.onboardingCompleted is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPatientProfile(data) {
+      return data.keys().hasAll([
+          'patientId', 'ownerId', 'authorizedUids', 'fullName', 'birthYear',
+          'conditionNotes', 'mobilityLevel', 'dailyStepTarget', 'doctorScheduleNote',
+          'inviteCode', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'patientId', 'ownerId', 'authorizedUids', 'fullName', 'birthYear',
+          'conditionNotes', 'mobilityLevel', 'dailyStepTarget', 'doctorScheduleNote',
+          'inviteCode', 'lastUsedInviteCode', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.patientId)
+        && isValidId(data.ownerId)
+        && isValidAuthorizedUids(data.authorizedUids)
+        && data.ownerId in data.authorizedUids
+        && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 100
+        && data.birthYear is number && data.birthYear >= 1900 && data.birthYear <= 2026
+        && data.conditionNotes is string && data.conditionNotes.size() <= 600
+        && data.mobilityLevel in ['independent', 'assisted', 'wheelchair']
+        && data.dailyStepTarget is number && data.dailyStepTarget >= 500 && data.dailyStepTarget <= 50000
+        && data.doctorScheduleNote is string && data.doctorScheduleNote.size() <= 600
+        && isValidId(data.inviteCode) && data.inviteCode.size() >= 6 && data.inviteCode.size() <= 24
+        && (!('lastUsedInviteCode' in data) || (data.lastUsedInviteCode is string && data.lastUsedInviteCode.size() <= 24))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCareInvite(data) {
+      return data.keys().hasAll(['inviteCode', 'patientId', 'ownerId', 'patientLabel', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['inviteCode', 'patientId', 'ownerId', 'patientLabel', 'active', 'createdAt', 'updatedAt'])
+        && isValidId(data.inviteCode) && data.inviteCode.size() >= 6 && data.inviteCode.size() <= 24
+        && isValidId(data.patientId)
+        && isValidId(data.ownerId)
+        && data.patientLabel is string && data.patientLabel.size() >= 1 && data.patientLabel.size() <= 100
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCaregiverRelationship(data) {
+      return data.keys().hasAll(['patientId', 'ownerId', 'memberUid', 'memberName', 'memberRole', 'status', 'authorizedUids', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['patientId', 'ownerId', 'memberUid', 'memberName', 'memberRole', 'status', 'authorizedUids', 'createdAt', 'updatedAt'])
+        && isValidId(data.patientId)
+        && isValidId(data.ownerId)
+        && isValidId(data.memberUid)
+        && data.memberName is string && data.memberName.size() >= 1 && data.memberName.size() <= 100
+        && data.memberRole in ['patient', 'family', 'caregiver']
+        && data.status in ['active', 'revoked']
+        && isValidAuthorizedUids(data.authorizedUids)
+        && data.ownerId in data.authorizedUids
+        && data.memberUid in data.authorizedUids
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCaregiverPermission(data) {
+      return data.keys().hasAll([
+          'patientId', 'ownerId', 'memberUid', 'canViewActivity', 'canEditRoutine',
+          'canWriteCareLog', 'canViewLocation', 'canManageSafeZone', 'canTriggerSOS',
+          'canViewReports', 'canUseAI', 'authorizedUids', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'patientId', 'ownerId', 'memberUid', 'canViewActivity', 'canEditRoutine',
+          'canWriteCareLog', 'canViewLocation', 'canManageSafeZone', 'canTriggerSOS',
+          'canViewReports', 'canUseAI', 'authorizedUids', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.patientId)
+        && isValidId(data.ownerId)
+        && isValidId(data.memberUid)
+        && data.canViewActivity is bool
+        && data.canEditRoutine is bool
+        && data.canWriteCareLog is bool
+        && data.canViewLocation is bool
+        && data.canManageSafeZone is bool
+        && data.canTriggerSOS is bool
+        && data.canViewReports is bool
+        && data.canUseAI is bool
+        && isValidAuthorizedUids(data.authorizedUids)
+        && data.ownerId in data.authorizedUids
+        && data.memberUid in data.authorizedUids
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDailyActivity(data) {
+      return data.keys().hasAll([
+          'patientId', 'ownerId', 'authorizedUids', 'dateKey', 'steps',
+          'distanceKm', 'caloriesKcal', 'durationMinutes', 'activityType',
+          'source', 'validationStatus', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'patientId', 'ownerId', 'authorizedUids', 'dateKey', 'steps',
+          'distanceKm', 'caloriesKcal', 'durationMinutes', 'activityType',
+          'source', 'validationStatus', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.patientId)
+        && isValidId(data.ownerId)
+        && isValidAuthorizedUids(data.authorizedUids)
+        && isValidDateKey(data.dateKey)
+        && data.steps is number && data.steps >= 0 && data.steps <= 200000
+        && data.distanceKm is number && data.distanceKm >= 0 && data.distanceKm <= 200
+        && data.caloriesKcal is number && data.caloriesKcal >= 0 && data.caloriesKcal <= 15000
+        && data.durationMinutes is number && data.durationMinutes >= 0 && data.durationMinutes <= 1440
+        && data.activityType in ['walk', 'light_exercise', 'daily_mobility', 'imported_sync']
+        && data.source in ['manual_input', 'session_timer', 'health_connect_import', 'apple_healthkit_import']
+        && data.validationStatus in ['verified_manual', 'imported_verified', 'needs_review']
+        && data.notes is string && data.notes.size() <= 300
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCareRoutine(data) {
+      return data.keys().hasAll([
+          'patientId', 'ownerId', 'authorizedUids', 'title', 'category',
+          'scheduledTime', 'instruction', 'completedToday', 'lastCompletedDate',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'patientId', 'ownerId', 'authorizedUids', 'title', 'category',
+          'scheduledTime', 'instruction', 'completedToday', 'lastCompletedDate',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.patientId)
+        && isValidId(data.ownerId)
+        && isValidAuthorizedUids(data.authorizedUids)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.category in ['meal', 'hydration', 'medication', 'movement', 'cognitive']
+        && data.scheduledTime is string && data.scheduledTime.size() == 5 && data.scheduledTime.matches('^[0-9]{2}:[0-9]{2}$')
+        && data.instruction is string && data.instruction.size() <= 300
+        && data.completedToday is bool
+        && data.lastCompletedDate is string && data.lastCompletedDate.size() <= 10
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCareLog(data) {
+      return data.keys().hasAll([
+          'patientId', 'ownerId', 'authorizedUids', 'authorName', 'mood',
+          'appetite', 'hydrationMl', 'summary', 'dateKey', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'patientId', 'ownerId', 'authorizedUids', 'authorName', 'mood',
+          'appetite', 'hydrationMl', 'summary', 'dateKey', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.patientId)
+        && isValidId(data.ownerId)
+        && isValidAuthorizedUids(data.authorizedUids)
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 100
+        && data.mood in ['calm', 'happy', 'restless', 'tired', 'confused']
+        && data.appetite in ['good', 'moderate', 'low']
+        && data.hydrationMl is number && data.hydrationMl >= 0 && data.hydrationMl <= 10000
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 1000
+        && isValidDateKey(data.dateKey)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEmergencyContact(data) {
+      return data.keys().hasAll(['patientId', 'ownerId', 'authorizedUids', 'name', 'relation', 'phone', 'isPrimary', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['patientId', 'ownerId', 'authorizedUids', 'name', 'relation', 'phone', 'isPrimary', 'createdAt', 'updatedAt'])
+        && isValidId(data.patientId)
+        && isValidId(data.ownerId)
+        && isValidAuthorizedUids(data.authorizedUids)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.relation is string && data.relation.size() >= 1 && data.relation.size() <= 60
+        && data.phone is string && data.phone.size() >= 5 && data.phone.size() <= 30
+        && data.isPrimary is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSafeZone(data) {
+      return data.keys().hasAll(['patientId', 'ownerId', 'authorizedUids', 'label', 'latitude', 'longitude', 'radiusMeters', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['patientId', 'ownerId', 'authorizedUids', 'label', 'latitude', 'longitude', 'radiusMeters', 'active', 'createdAt', 'updatedAt'])
+        && isValidId(data.patientId)
+        && isValidId(data.ownerId)
+        && isValidAuthorizedUids(data.authorizedUids)
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 80
+        && data.latitude is number && data.latitude >= -90 && data.latitude <= 90
+        && data.longitude is number && data.longitude >= -180 && data.longitude <= 180
+        && data.radiusMeters is number && data.radiusMeters >= 20 && data.radiusMeters <= 10000
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLocationRecord(data) {
+      return data.keys().hasAll(['patientId', 'ownerId', 'authorizedUids', 'latitude', 'longitude', 'accuracyMeters', 'source', 'insideSafeZone', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['patientId', 'ownerId', 'authorizedUids', 'latitude', 'longitude', 'accuracyMeters', 'source', 'insideSafeZone', 'createdAt', 'updatedAt'])
+        && isValidId(data.patientId)
+        && isValidId(data.ownerId)
+        && isValidAuthorizedUids(data.authorizedUids)
+        && data.latitude is number && data.latitude >= -90 && data.latitude <= 90
+        && data.longitude is number && data.longitude >= -180 && data.longitude <= 180
+        && data.accuracyMeters is number && data.accuracyMeters >= 0 && data.accuracyMeters <= 50000
+        && data.source in ['browser_geolocation', 'manual_checkin']
+        && data.insideSafeZone is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCareAlert(data) {
+      return data.keys().hasAll(['patientId', 'ownerId', 'authorizedUids', 'type', 'title', 'message', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['patientId', 'ownerId', 'authorizedUids', 'type', 'title', 'message', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(data.patientId)
+        && isValidId(data.ownerId)
+        && isValidAuthorizedUids(data.authorizedUids)
+        && data.type in ['sos', 'safe_zone_exit', 'routine_reminder', 'system_notice']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 400
+        && data.status in ['active', 'acknowledged', 'resolved']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCognitiveActivity(data) {
+      return data.keys().hasAll(['patientId', 'ownerId', 'authorizedUids', 'exerciseType', 'scorePercent', 'durationSeconds', 'notes', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['patientId', 'ownerId', 'authorizedUids', 'exerciseType', 'scorePercent', 'durationSeconds', 'notes', 'createdAt', 'updatedAt'])
+        && isValidId(data.patientId)
+        && isValidId(data.ownerId)
+        && isValidAuthorizedUids(data.authorizedUids)
+        && data.exerciseType in ['memory_match', 'daily_orientation', 'word_recall', 'calm_breathing']
+        && data.scorePercent is number && data.scorePercent >= 0 && data.scorePercent <= 100
+        && data.durationSeconds is number && data.durationSeconds >= 1 && data.durationSeconds <= 7200
+        && data.notes is string && data.notes.size() <= 300
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCareReport(data) {
+      return data.keys().hasAll(['patientId', 'ownerId', 'authorizedUids', 'periodLabel', 'totalSteps', 'routineAdherencePercent', 'summaryText', 'generatedBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['patientId', 'ownerId', 'authorizedUids', 'periodLabel', 'totalSteps', 'routineAdherencePercent', 'summaryText', 'generatedBy', 'createdAt', 'updatedAt'])
+        && isValidId(data.patientId)
+        && isValidId(data.ownerId)
+        && isValidAuthorizedUids(data.authorizedUids)
+        && data.periodLabel is string && data.periodLabel.size() >= 1 && data.periodLabel.size() <= 60
+        && data.totalSteps is number && data.totalSteps >= 0 && data.totalSteps <= 10000000
+        && data.routineAdherencePercent is number && data.routineAdherencePercent >= 0 && data.routineAdherencePercent <= 100
+        && data.summaryText is string && data.summaryText.size() >= 1 && data.summaryText.size() <= 4000
+        && data.generatedBy in ['user_export', 'gemini_assistant']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 1. users (PII strictly isolated to owner)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isVerified() && isValidId(userId) && request.auth.uid == userId
+        && isValidUserAccount(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(userId) && request.auth.uid == userId
+        && isValidUserAccount(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'role', 'patientModeEnabled', 'fontScale', 'heightCm',
+          'weightKg', 'dailyStepTarget', 'aiConsentGranted', 'locationConsentGranted',
+          'healthBridgeProvider', 'activePatientId', 'onboardingCompleted', 'updatedAt'
+        ]);
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    // 2. patient_profiles
+    match /patient_profiles/{patientId} {
+      allow get: if isSignedIn() && isValidId(patientId)
+        && (
+          (resource == null && isVerified() && patientId == 'pt_' + request.auth.uid)
+          || (resource != null && (existing().ownerId == request.auth.uid || request.auth.uid in existing().authorizedUids))
+        );
+      allow list: if isSignedIn() && request.auth.uid in resource.data.authorizedUids;
+      allow create: if isVerified() && isValidId(patientId)
+        && isValidPatientProfile(incoming())
+        && incoming().patientId == patientId
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().authorizedUids
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(patientId)
+        && isValidPatientProfile(incoming())
+        && incoming().patientId == existing().patientId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (existing().ownerId == request.auth.uid
+            && incoming().ownerId in incoming().authorizedUids
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'fullName', 'birthYear', 'conditionNotes', 'mobilityLevel',
+              'dailyStepTarget', 'doctorScheduleNote', 'inviteCode', 'authorizedUids', 'updatedAt'
+            ]))
+          ||
+          (incoming().diff(existing()).affectedKeys().hasOnly(['authorizedUids', 'lastUsedInviteCode', 'updatedAt'])
+            && incoming().authorizedUids.hasAll(existing().authorizedUids)
+            && incoming().authorizedUids.size() == existing().authorizedUids.size() + 1
+            && request.auth.uid in incoming().authorizedUids
+            && ('lastUsedInviteCode' in incoming())
+            && isValidId(incoming().lastUsedInviteCode)
+            && exists(/databases/$(database)/documents/care_invites/$(incoming().lastUsedInviteCode))
+            && get(/databases/$(database)/documents/care_invites/$(incoming().lastUsedInviteCode)).data.patientId == patientId
+            && get(/databases/$(database)/documents/care_invites/$(incoming().lastUsedInviteCode)).data.active == true
+            && (
+              !exists(/databases/$(database)/documents/caregiver_relationships/$(patientId + '_' + request.auth.uid))
+              || get(/databases/$(database)/documents/caregiver_relationships/$(patientId + '_' + request.auth.uid)).data.status != 'revoked'
+            ))
+        );
+      allow delete: if isSignedIn() && isValidId(patientId) && existing().ownerId == request.auth.uid;
+    }
+
+    // 3. care_invites (exact-code lookup only, no list)
+    match /care_invites/{inviteCode} {
+      allow get: if isVerified() && isValidId(inviteCode);
+      allow list: if false;
+      allow create: if isVerified() && isValidId(inviteCode)
+        && isValidCareInvite(incoming())
+        && incoming().inviteCode == inviteCode
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isPatientOwner(incoming().patientId);
+      allow update: if isVerified() && isValidId(inviteCode)
+        && isValidCareInvite(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().patientId == existing().patientId
+        && incoming().inviteCode == existing().inviteCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['active', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(inviteCode) && existing().ownerId == request.auth.uid;
+    }
+
+    // 4. caregiver_relationships
+    match /caregiver_relationships/{relId} {
+      allow get: if isSignedIn() && isValidId(relId)
+        && (
+          (resource == null && isVerified() && relId.matches('^.+_' + request.auth.uid + '$'))
+          || (resource != null && request.auth.uid in existing().authorizedUids)
+        );
+      allow list: if isSignedIn() && request.auth.uid in resource.data.authorizedUids;
+      allow create: if isVerified() && isValidId(relId)
+        && isValidCaregiverRelationship(incoming())
+        && relId == incoming().patientId + '_' + incoming().memberUid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isPatientMember(incoming().patientId)
+        && incoming().ownerId == get(/databases/$(database)/documents/patient_profiles/$(incoming().patientId)).data.ownerId
+        && (incoming().ownerId == request.auth.uid || incoming().memberUid == request.auth.uid);
+      allow update: if isVerified() && isValidId(relId)
+        && isValidCaregiverRelationship(incoming())
+        && incoming().patientId == existing().patientId
+        && incoming().ownerId == existing().ownerId
+        && incoming().memberUid == existing().memberUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (existing().ownerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'memberRole', 'memberName', 'updatedAt']))
+          ||
+          (existing().memberUid == request.auth.uid
+            && existing().status == 'active'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['memberName', 'updatedAt']))
+        );
+      allow delete: if isSignedIn() && isValidId(relId) && (existing().ownerId == request.auth.uid || existing().memberUid == request.auth.uid);
+    }
+
+    // 5. caregiver_permissions
+    match /caregiver_permissions/{permId} {
+      allow get: if isSignedIn() && isValidId(permId) && request.auth.uid in existing().authorizedUids;
+      allow list: if isSignedIn() && request.auth.uid in resource.data.authorizedUids;
+      allow create: if isVerified() && isValidId(permId)
+        && isValidCaregiverPermission(incoming())
+        && permId == incoming().patientId + '_' + incoming().memberUid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isPatientMember(incoming().patientId)
+        && incoming().ownerId == get(/databases/$(database)/documents/patient_profiles/$(incoming().patientId)).data.ownerId
+        && (incoming().ownerId == request.auth.uid || incoming().memberUid == request.auth.uid);
+      allow update: if isVerified() && isValidId(permId)
+        && isValidCaregiverPermission(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().patientId == existing().patientId
+        && incoming().ownerId == existing().ownerId
+        && incoming().memberUid == existing().memberUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'canViewActivity', 'canEditRoutine', 'canWriteCareLog', 'canViewLocation',
+          'canManageSafeZone', 'canTriggerSOS', 'canViewReports', 'canUseAI', 'updatedAt'
+        ]);
+      allow delete: if isSignedIn() && isValidId(permId) && (existing().ownerId == request.auth.uid || existing().memberUid == request.auth.uid);
+    }
+
+    // 6. daily_activities
+    match /daily_activities/{activityId} {
+      allow get: if isSignedIn() && isValidId(activityId) && request.auth.uid in existing().authorizedUids;
+      allow list: if isSignedIn() && request.auth.uid in resource.data.authorizedUids;
+      allow create: if isVerified() && isValidId(activityId)
+        && isValidDailyActivity(incoming())
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().authorizedUids
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isActiveCareMember(incoming().patientId);
+      allow update: if isVerified() && isValidId(activityId)
+        && isValidDailyActivity(incoming())
+        && (
+          isOwnerSyncingAuthorizedUids(existing().patientId)
+          ||
+          (request.auth.uid in existing().authorizedUids
+            && isActiveCareMember(existing().patientId)
+            && incoming().patientId == existing().patientId
+            && incoming().ownerId == existing().ownerId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'steps', 'distanceKm', 'caloriesKcal', 'durationMinutes', 'activityType',
+              'source', 'validationStatus', 'notes', 'updatedAt'
+            ]))
+        );
+      allow delete: if isSignedIn() && isValidId(activityId) && (existing().ownerId == request.auth.uid || isPatientOwner(existing().patientId));
+    }
+
+    // 7. care_routines
+    match /care_routines/{routineId} {
+      allow get: if isSignedIn() && isValidId(routineId) && request.auth.uid in existing().authorizedUids;
+      allow list: if isSignedIn() && request.auth.uid in resource.data.authorizedUids;
+      allow create: if isVerified() && isValidId(routineId)
+        && isValidCareRoutine(incoming())
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().authorizedUids
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && canMemberEditRoutine(incoming().patientId);
+      allow update: if isVerified() && isValidId(routineId)
+        && isValidCareRoutine(incoming())
+        && (
+          isOwnerSyncingAuthorizedUids(existing().patientId)
+          ||
+          (request.auth.uid in existing().authorizedUids
+            && isActiveCareMember(existing().patientId)
+            && incoming().patientId == existing().patientId
+            && incoming().ownerId == existing().ownerId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && (
+              incoming().diff(existing()).affectedKeys().hasOnly(['completedToday', 'lastCompletedDate', 'updatedAt'])
+              ||
+              (canMemberEditRoutine(existing().patientId)
+                && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'scheduledTime', 'instruction', 'completedToday', 'lastCompletedDate', 'updatedAt']))
+            ))
+        );
+      allow delete: if isSignedIn() && isValidId(routineId) && (existing().ownerId == request.auth.uid || isPatientOwner(existing().patientId));
+    }
+
+    // 8. care_logs
+    match /care_logs/{logId} {
+      allow get: if isSignedIn() && isValidId(logId) && request.auth.uid in existing().authorizedUids;
+      allow list: if isSignedIn() && request.auth.uid in resource.data.authorizedUids;
+      allow create: if isVerified() && isValidId(logId)
+        && isValidCareLog(incoming())
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().authorizedUids
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && canMemberWriteCareLog(incoming().patientId);
+      allow update: if isVerified() && isValidId(logId)
+        && isValidCareLog(incoming())
+        && (
+          isOwnerSyncingAuthorizedUids(existing().patientId)
+          ||
+          (existing().ownerId == request.auth.uid
+            && isActiveCareMember(existing().patientId)
+            && incoming().patientId == existing().patientId
+            && incoming().ownerId == existing().ownerId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['mood', 'appetite', 'hydrationMl', 'summary', 'updatedAt']))
+        );
+      allow delete: if isSignedIn() && isValidId(logId) && (existing().ownerId == request.auth.uid || isPatientOwner(existing().patientId));
+    }
+
+    // 9. emergency_contacts
+    match /emergency_contacts/{contactId} {
+      allow get: if isSignedIn() && isValidId(contactId) && request.auth.uid in existing().authorizedUids;
+      allow list: if isSignedIn() && request.auth.uid in resource.data.authorizedUids;
+      allow create: if isVerified() && isValidId(contactId)
+        && isValidEmergencyContact(incoming())
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().authorizedUids
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isActiveCareMember(incoming().patientId);
+      allow update: if isVerified() && isValidId(contactId)
+        && isValidEmergencyContact(incoming())
+        && (
+          isOwnerSyncingAuthorizedUids(existing().patientId)
+          ||
+          (request.auth.uid in existing().authorizedUids
+            && isActiveCareMember(existing().patientId)
+            && incoming().patientId == existing().patientId
+            && incoming().ownerId == existing().ownerId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'relation', 'phone', 'isPrimary', 'updatedAt']))
+        );
+      allow delete: if isSignedIn() && isValidId(contactId) && (existing().ownerId == request.auth.uid || isPatientOwner(existing().patientId));
+    }
+
+    // 10. safe_zones
+    match /safe_zones/{zoneId} {
+      allow get: if isSignedIn() && isValidId(zoneId) && request.auth.uid in existing().authorizedUids;
+      allow list: if isSignedIn() && request.auth.uid in resource.data.authorizedUids;
+      allow create: if isVerified() && isValidId(zoneId)
+        && isValidSafeZone(incoming())
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().authorizedUids
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && canMemberManageSafeZone(incoming().patientId);
+      allow update: if isVerified() && isValidId(zoneId)
+        && isValidSafeZone(incoming())
+        && (
+          isOwnerSyncingAuthorizedUids(existing().patientId)
+          ||
+          (request.auth.uid in existing().authorizedUids
+            && canMemberManageSafeZone(existing().patientId)
+            && incoming().patientId == existing().patientId
+            && incoming().ownerId == existing().ownerId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['label', 'latitude', 'longitude', 'radiusMeters', 'active', 'updatedAt']))
+        );
+      allow delete: if isSignedIn() && isValidId(zoneId) && (existing().ownerId == request.auth.uid || isPatientOwner(existing().patientId));
+    }
+
+    // 11. location_records
+    match /location_records/{recordId} {
+      allow get: if isSignedIn() && isValidId(recordId) && request.auth.uid in existing().authorizedUids;
+      allow list: if isSignedIn() && request.auth.uid in resource.data.authorizedUids;
+      allow create: if isVerified() && isValidId(recordId)
+        && isValidLocationRecord(incoming())
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().authorizedUids
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isActiveCareMember(incoming().patientId);
+      allow update: if isVerified() && isValidId(recordId)
+        && isValidLocationRecord(incoming())
+        && isOwnerSyncingAuthorizedUids(existing().patientId);
+      allow delete: if isSignedIn() && isValidId(recordId) && (existing().ownerId == request.auth.uid || isPatientOwner(existing().patientId));
+    }
+
+    // 12. care_alerts (with terminal state locking on resolved)
+    match /care_alerts/{alertId} {
+      allow get: if isSignedIn() && isValidId(alertId) && request.auth.uid in existing().authorizedUids;
+      allow list: if isSignedIn() && request.auth.uid in resource.data.authorizedUids;
+      allow create: if isVerified() && isValidId(alertId)
+        && isValidCareAlert(incoming())
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().authorizedUids
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (incoming().type == 'sos' && canMemberTriggerSOS(incoming().patientId))
+          ||
+          (incoming().type != 'sos' && isActiveCareMember(incoming().patientId))
+        );
+      allow update: if isVerified() && isValidId(alertId)
+        && isValidCareAlert(incoming())
+        && (
+          isOwnerSyncingAuthorizedUids(existing().patientId)
+          ||
+          (request.auth.uid in existing().authorizedUids
+            && isActiveCareMember(existing().patientId)
+            && existing().status != 'resolved'
+            && incoming().patientId == existing().patientId
+            && incoming().ownerId == existing().ownerId
+            && incoming().type == existing().type
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        );
+      allow delete: if isSignedIn() && isValidId(alertId) && (existing().ownerId == request.auth.uid || isPatientOwner(existing().patientId));
+    }
+
+    // 13. cognitive_activities
+    match /cognitive_activities/{sessionId} {
+      allow get: if isSignedIn() && isValidId(sessionId) && request.auth.uid in existing().authorizedUids;
+      allow list: if isSignedIn() && request.auth.uid in resource.data.authorizedUids;
+      allow create: if isVerified() && isValidId(sessionId)
+        && isValidCognitiveActivity(incoming())
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().authorizedUids
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isActiveCareMember(incoming().patientId);
+      allow update: if isVerified() && isValidId(sessionId)
+        && isValidCognitiveActivity(incoming())
+        && isOwnerSyncingAuthorizedUids(existing().patientId);
+      allow delete: if isSignedIn() && isValidId(sessionId) && (existing().ownerId == request.auth.uid || isPatientOwner(existing().patientId));
+    }
+
+    // 14. care_reports
+    match /care_reports/{reportId} {
+      allow get: if isSignedIn() && isValidId(reportId) && request.auth.uid in existing().authorizedUids;
+      allow list: if isSignedIn() && request.auth.uid in resource.data.authorizedUids;
+      allow create: if isVerified() && isValidId(reportId)
+        && isValidCareReport(incoming())
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().authorizedUids
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isActiveCareMember(incoming().patientId);
+      allow update: if isVerified() && isValidId(reportId)
+        && isValidCareReport(incoming())
+        && isOwnerSyncingAuthorizedUids(existing().patientId);
+      allow delete: if isSignedIn() && isValidId(reportId) && (existing().ownerId == request.auth.uid || isPatientOwner(existing().patientId));
+    }
+  }
+}
